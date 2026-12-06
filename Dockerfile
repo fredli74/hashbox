@@ -2,7 +2,9 @@
 
 FROM golang:1.26.11 AS builder
 WORKDIR /src
-COPY . ./
+COPY pkg ./pkg
+COPY server ./server
+COPY util ./util
 
 ENV CGO_ENABLED=0
 ARG HASHBOX_REVISION
