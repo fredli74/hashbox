@@ -179,6 +179,83 @@ func TestVerifyContentWrongBlock(t *testing.T) {
 	}
 }
 
+// The index pass visits a full batch of pending entries while the entry after the
+// batch sits read ahead in the same buffered chunk. The batch links to that entry
+// and the visit invalidates it, so reading it as valid trips the pass.
+func TestVerifyIndexesAfterInvalidatingReadAhead(t *testing.T) {
+	slot := func(id core.Byte128) int64 { return int64(calculateIXEntryOffset(id)) }
+	chunk := func(offset int64) int64 {
+		return (offset - storageFileHeaderSize) / int64(storageFileTypeInfo[storageFileTypeIndex].BufferSize)
+	}
+	newBlock := func(content string, links []core.Byte128) *core.HashboxBlock {
+		var data bytearray.ByteArray
+		if _, err := data.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+		return core.NewHashboxBlock(core.BlockDataTypeRaw, data, links)
+	}
+
+	// the batch, less its linking block, is index entries only, a stored block each would take minutes of syncs
+	var fillers []core.Byte128
+	last := int64(0)
+	for i := range checkAheadBlocks - 1 {
+		fillers = append(fillers, core.Hash([]byte(fmt.Sprintf("filler %d", i))))
+		last = max(last, slot(fillers[i]))
+	}
+	var linking, invalidated *core.HashboxBlock
+	for i := 0; linking == nil; i++ {
+		x := newBlock(fmt.Sprintf("invalidated %d", i), nil)
+		l := newBlock("linking", []core.Byte128{x.BlockID})
+		trigger := max(last, slot(l.BlockID))
+		if slot(x.BlockID) > trigger && chunk(slot(x.BlockID)) == chunk(trigger) {
+			linking, invalidated = l, x
+		} else {
+			x.Release()
+			l.Release()
+		}
+	}
+
+	dataDir, indexDir := t.TempDir(), t.TempDir()
+	store := NewStore(dataDir, indexDir)
+	for _, block := range []*core.HashboxBlock{invalidated, linking} {
+		if !store.WriteBlock(block) {
+			t.Fatalf("block %x was not stored", block.BlockID[:])
+		}
+		block.Release()
+	}
+	// fillers point at the meta of the invalidated block, a fault of their own
+	target, _, _, err := store.readIXEntry(invalidated.BlockID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// the search above placed every entry by its home slot, a probe would move it
+	for _, id := range fillers {
+		_, ixFileNumber, ixOffset := store.findIXOffset(id, true)
+		if ixFileNumber != 0 || ixOffset != slot(id) {
+			t.Fatalf("filler %x probed to %x:%x, home %x", id[:], ixFileNumber, ixOffset, slot(id))
+		}
+		store.writeIXEntry(ixFileNumber, ixOffset, &StorageIXEntry{flags: entryFlagExists | entryFlagNoLinks, blockID: id, location: target.location}, false)
+	}
+	for _, id := range []core.Byte128{linking.BlockID, invalidated.BlockID} {
+		_, ixFileNumber, ixOffset, err := store.readIXEntry(id)
+		if err != nil || ixFileNumber != 0 || ixOffset != slot(id) {
+			t.Fatalf("block %x probed to %x:%x, home %x", id[:], ixFileNumber, ixOffset, slot(id))
+		}
+	}
+	store.Close()
+
+	store = NewStore(dataDir, indexDir)
+	t.Cleanup(store.Close)
+	corruptRawBlock(t, store, invalidated.BlockID)
+	verified := make(map[core.Byte128]bool)
+	store.CheckIndexes(verified, true, false)
+	for _, id := range []core.Byte128{linking.BlockID, invalidated.BlockID} {
+		if v, checked := verified[id]; !checked || v {
+			t.Errorf("block %x: checked %v valid %v, want checked and invalid", id[:], checked, v)
+		}
+	}
+}
+
 // One check ahead takes at most checkAheadBlocks blocks, so the links of a block
 // with more are read a window at a time, not all again for every window.
 func TestVerifyReadsOneWindowOfLinks(t *testing.T) {

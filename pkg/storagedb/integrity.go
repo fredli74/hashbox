@@ -522,48 +522,43 @@ func (store *Store) CheckIndexes(verifiedBlocks map[core.Byte128]bool, fullVerif
 			core.Abort("Index file %x size is not evenly divisable by the index entry size, file must be damaged", ixFileNumber)
 		}
 
-		func() {
-			reader, err := core.OpenBufferedReader(ixFile.Path, 32768, ixFile.Flag)
-			core.AbortOnError(err)
-			defer func() {
-				core.AbortOnError(reader.File.Close())
-			}()
+		_, err := ixFile.Reader.Seek(storageFileHeaderSize, io.SeekStart)
+		core.AbortOnError(err)
 
-			_, err = reader.Seek(storageFileHeaderSize, io.SeekStart)
-			core.AbortOnError(err)
+		lastProgress := -1
+		for offset := int64(storageFileHeaderSize); offset < ixSize; offset += storageIXEntrySize {
+			n := int64(ixEntry.Unserialize(ixFile.Reader))
+			core.ASSERT(n == storageIXEntrySize, n) // ixEntry unserialize broken ?
 
-			lastProgress := -1
-			for offset := int64(storageFileHeaderSize); offset < ixSize; offset += storageIXEntrySize {
-				n := int64(ixEntry.Unserialize(reader))
-				core.ASSERT(n == storageIXEntrySize, n) // ixEntry unserialize broken ?
-
-				if ixEntry.flags&entryFlagInvalid == entryFlagInvalid {
-					core.Log(core.LogDebug, "Skipping invalid index entry for %x found at %x:%x", ixEntry.blockID[:], ixFileNumber, offset)
-				} else if ixEntry.flags&entryFlagExists == entryFlagExists {
-					o := int64(calculateIXEntryOffset(ixEntry.blockID))
-					if offset < o {
-						core.Abort("Block %x found on an invalid offset %x, it should be >= %x", ixEntry.blockID[:], offset, o)
-					}
-
-					v, checked := verifiedBlocks[ixEntry.blockID]
-					if !checked {
-						e := ixEntry
-						pending = append(pending, &e)
-						if len(pending) == checkAheadBlocks {
-							visitPending()
-						}
-					} else {
-						core.ASSERT(v, "Block %x was previously marked invalid", ixEntry.blockID[:])
-					}
+			if ixEntry.flags&entryFlagInvalid == entryFlagInvalid {
+				core.Log(core.LogDebug, "Skipping invalid index entry for %x found at %x:%x", ixEntry.blockID[:], ixFileNumber, offset)
+			} else if ixEntry.flags&entryFlagExists == entryFlagExists {
+				o := int64(calculateIXEntryOffset(ixEntry.blockID))
+				if offset < o {
+					core.Abort("Block %x found on an invalid offset %x, it should be >= %x", ixEntry.blockID[:], offset, o)
 				}
 
-				p := int(offset * 100 / ixSize)
-				if p > lastProgress {
-					lastProgress = p
-					fmt.Printf("%d%%\r", lastProgress)
+				v, checked := verifiedBlocks[ixEntry.blockID]
+				if !checked {
+					e := ixEntry
+					pending = append(pending, &e)
+					if len(pending) == checkAheadBlocks {
+						visitPending()
+						// the visits moved the reader and invalidated entries it had read ahead
+						_, err = ixFile.Reader.Seek(offset+storageIXEntrySize, io.SeekStart)
+						core.AbortOnError(err)
+					}
+				} else {
+					core.ASSERT(v, "Block %x was previously marked invalid", ixEntry.blockID[:])
 				}
 			}
-			visitPending()
-		}()
+
+			p := int(offset * 100 / ixSize)
+			if p > lastProgress {
+				lastProgress = p
+				fmt.Printf("%d%%\r", lastProgress)
+			}
+		}
+		visitPending()
 	}
 }
