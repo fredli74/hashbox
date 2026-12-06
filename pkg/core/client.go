@@ -59,9 +59,10 @@ type Client struct {
 	RetryWait  time.Duration // interval between retries
 	retryCount int           // total retries this session
 
+	closing atomic.Bool // set under dispatchMutex together with closing the channels, read anywhere
+
 	// mutex protected
 	dispatchMutex  sync.Mutex
-	closing        bool
 	blockQueueMap  map[Byte128]*blockQueueEntry
 	blockQueueList []*blockQueueEntry
 
@@ -121,7 +122,7 @@ func (c *Client) Paint(what string) {
 
 func (c *Client) Close(polite bool) {
 	c.dispatchMutex.Lock()
-	if !c.closing {
+	if !c.closing.Load() {
 		if polite {
 			c.dispatchMutex.Unlock()
 			func() {
@@ -135,7 +136,7 @@ func (c *Client) Close(polite bool) {
 			}()
 			c.dispatchMutex.Lock()
 		}
-		c.closing = true
+		c.closing.Store(true)
 		close(c.dispatchChannel)
 		close(c.blockWriteChannel)
 	}
@@ -191,7 +192,7 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 		c.sendworkers++
 		go func() {
 			defer func() { // a panic was raised inside the goroutine
-				if r := recover(); !c.closing && r != nil {
+				if r := recover(); !c.closing.Load() && r != nil {
 					if c.lastError != nil {
 						panic(c.lastError)
 					}
@@ -215,7 +216,7 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 				c.dispatchMutex.Lock()
 				// Blocks are handed to the writer under the lock and in queue order, so a parent never reaches
 				// the server before its children. Later blocks may be written while earlier ones wait for their ACK.
-				inOrder := !c.closing // the write channel is closed under this lock
+				inOrder := !c.closing.Load() // the write channel is closed under this lock
 				for i := 0; workItem == nil && i < len(c.blockQueueList); i++ {
 					entry := c.blockQueueList[i]
 					switch entry.state {
@@ -227,18 +228,18 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 					case blockStateProcessing: // skip, being compressed
 						inOrder = false
 					case blockStateProcessed:
-						if inOrder {
-							select {
-							case c.blockWriteChannel <- &messageDispatch{msg: &ProtocolMessage{Type: MsgTypeWriteBlock, Data: &MsgClientWriteBlock{Block: entry.block}}, entry: entry}:
-								entry.state = blockStateSending
-								atomic.AddInt64(&c.WriteData, int64(entry.block.UncompressedSize))
-								atomic.AddInt64(&c.WriteDataCompressed, int64(entry.block.CompressedSize))
-								atomic.AddInt32(&c.transmittedBlocks, 1)
-								c.Paint("*")
-								Log(LogTrace, "Upload block %x (links=%d, size=%d, compressed=%d)", entry.block.BlockID, len(entry.block.Links), entry.block.UncompressedSize, entry.block.CompressedSize)
-							default: // the writer is full, try again later
-								inOrder = false
-							}
+						// only workers fill the write channel, under this lock, so a send with room never blocks
+						if inOrder && len(c.blockWriteChannel) < cap(c.blockWriteChannel) {
+							entry.state = blockStateSending
+							atomic.AddInt64(&c.WriteData, int64(entry.block.UncompressedSize))
+							atomic.AddInt64(&c.WriteDataCompressed, int64(entry.block.CompressedSize))
+							atomic.AddInt32(&c.transmittedBlocks, 1)
+							c.Paint("*")
+							Log(LogTrace, "Upload block %x (links=%d, size=%d, compressed=%d)", entry.block.BlockID, len(entry.block.Links), entry.block.UncompressedSize, entry.block.CompressedSize)
+							// the writer owns the block from here, its Serialize rewrites the sizes of a raw block
+							c.blockWriteChannel <- &messageDispatch{msg: &ProtocolMessage{Type: MsgTypeWriteBlock, Data: &MsgClientWriteBlock{Block: entry.block}}, entry: entry}
+						} else {
+							inOrder = false
 						}
 					case blockStateSending: // skip, waiting for ACK
 					case blockStateCompleted:
@@ -256,7 +257,7 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 						Abort("ASSERT! Invalid state %d for blockQueue entry", entry.state)
 					}
 				}
-				if workItem == nil && (len(c.blockQueueList) == 0 || c.closing) {
+				if workItem == nil && (len(c.blockQueueList) == 0 || c.closing.Load()) {
 					done = true
 					c.sendworkers--
 					//						fmt.Println("worker stopping")
@@ -381,7 +382,7 @@ const maxInFlight = 1024
 // for a reply are resent in order; every client message is safe to repeat.
 func (c *Client) ioHandler() {
 	defer func() {
-		if r := recover(); !c.closing && r != nil { // a panic was raised inside the goroutine
+		if r := recover(); !c.closing.Load() && r != nil { // a panic was raised inside the goroutine
 			err, ok := r.(error)
 			if !ok {
 				err = fmt.Errorf("%v", r)
@@ -429,7 +430,7 @@ func (c *Client) nextOutgoing(failed chan any) (*messageDispatch, bool) {
 func (c *Client) streamConnection() (closed bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			closed = c.closing
+			closed = c.closing.Load()
 			if !closed {
 				c.retryOrPanic(r)
 				if c.connection != nil {
@@ -443,7 +444,7 @@ func (c *Client) streamConnection() (closed bool) {
 		c.retryCount++
 		Log(LogInfo, "Retrying connection in %s", c.RetryWait)
 		time.Sleep(c.RetryWait)
-		if c.closing {
+		if c.closing.Load() {
 			return true
 		}
 		Log(LogInfo, "Reconnecting to server")
@@ -537,7 +538,7 @@ func (c *Client) retryOrPanic(err any) {
 // dispatchMessage queues a message, returnChannel (if set) receives the reply
 func (c *Client) dispatchMessage(msgType uint32, msgData interface{}, returnChannel chan *ProtocolMessage, entry *blockQueueEntry) {
 	defer func() {
-		if r := recover(); !c.closing && r != nil { // a panic was raised (most likely the channel was closed)
+		if r := recover(); !c.closing.Load() && r != nil { // a panic was raised (most likely the channel was closed)
 			if c.lastError != nil {
 				panic(c.lastError)
 			}
@@ -545,7 +546,7 @@ func (c *Client) dispatchMessage(msgType uint32, msgData interface{}, returnChan
 		}
 	}()
 
-	if !c.closing {
+	if !c.closing.Load() {
 		select {
 		case c.dispatchChannel <- &messageDispatch{msg: &ProtocolMessage{Type: msgType, Data: msgData}, returnChannel: returnChannel, entry: entry}:
 			return
@@ -641,7 +642,7 @@ func (c *Client) StoreBlock(block *HashboxBlock) Byte128 {
 	// Add the block to the io queue
 	for queued := false; !queued; {
 		c.dispatchMutex.Lock()
-		if c.closing {
+		if c.closing.Load() {
 			c.dispatchMutex.Unlock()
 			panic(errors.New("connection closed"))
 		}
@@ -680,7 +681,7 @@ func (c *Client) Done() bool {
 	}
 	c.dispatchMutex.Lock()
 	defer c.dispatchMutex.Unlock()
-	return c.closing || len(c.blockQueueMap) == 0
+	return c.closing.Load() || len(c.blockQueueMap) == 0
 }
 
 // binary.BigEndian.Get and binary.BigEndian.Put  much faster than
