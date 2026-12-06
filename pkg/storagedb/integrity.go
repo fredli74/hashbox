@@ -10,6 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"slices"
+	"sync"
 
 	"github.com/fredli74/hashbox/pkg/core"
 )
@@ -256,91 +259,221 @@ func (store *Store) RecoverData(startfile int32, endfile int32) (repairCount int
 	return
 }
 
-func (store *Store) checkBlockFromIXEntry(ixEntry *StorageIXEntry, verifiedBlocks map[core.Byte128]bool, fullVerify bool, readOnly bool) error {
-	err := (func() error {
-		metaFileNumber, metaOffset := ixEntry.location.Get()
-		metaEntry, err := store.readMetaEntry(metaFileNumber, metaOffset)
-		if err != nil {
-			return err
-		}
+// treeCheck is one walk over block trees. The checks of each block by itself run
+// ahead of the walk on all cores, and the walk takes their verdicts in link order,
+// so what it reports, invalidates and aborts on keeps that order.
+type treeCheck struct {
+	store          *Store
+	verifiedBlocks map[core.Byte128]bool
+	verdicts       map[core.Byte128]*verdict // checked ahead, not yet visited
+	fullVerify     bool
+	readOnly       bool
+}
 
-		dataFileNumber, dataOffset := metaEntry.location.Get()
-		dataFile := store.getNumberedFile(storageFileTypeData, dataFileNumber, false)
-		if dataFile == nil {
-			return fmt.Errorf("error reading block from file %x, file does not exist", dataFileNumber)
-		}
+type verdict struct {
+	ixEntry *StorageIXEntry
+	fault   error
+	crash   any // a worker panic would bypass the server's recover and kill the process, the visit raises it on the walk goroutine
+}
 
-		var dataEntry StorageDataEntry
-		defer dataEntry.Release()
+type blockRead struct {
+	verdict   *verdict
+	metaEntry *StorageMetaEntry
+	data      StorageDataEntry
+}
 
-		core.Log(core.LogTrace, "Read %x:%x block %x", dataFileNumber, dataOffset, ixEntry.blockID[:])
-		_, err = dataFile.Reader.Seek(dataOffset, io.SeekStart)
-		core.AbortOnError(err)
-		if fullVerify {
-			dataEntry.Unserialize(dataFile.Reader)
-			dataEntry.block.UncompressData()
-			if !dataEntry.block.VerifyBlock() {
-				return fmt.Errorf("error reading block %x, content verification failed", ixEntry.blockID[:])
+// checkAheadBlocks is how many blocks are checked between waits for the workers,
+// enough that the cores idling through the end of each wait cost little.
+const checkAheadBlocks = 4096
+
+// checkAhead checks the blocks next in walk order: next and, depth first, what
+// they link to. The store is read on this goroutine only, its file pool is not safe for
+// concurrent use. The checks, where the inflate and hash of a full verify spend
+// the CPU, run on all cores, so a worker per core plus this goroutine hold one
+// block each.
+func (c *treeCheck) checkAhead(next []*StorageIXEntry) {
+	reads := make(chan *blockRead)
+	var workers sync.WaitGroup
+	for range runtime.GOMAXPROCS(0) {
+		workers.Go(func() {
+			for r := range reads {
+				func() {
+					defer func() { r.verdict.crash = recover() }()
+					r.verdict.fault = r.fault(c.fullVerify)
+				}()
 			}
-			core.Log(core.LogTrace, "Block %x location %x:%x and content verified (%s, %.0f%% compr)", ixEntry.blockID[:], dataFileNumber, dataOffset, core.HumanSize(int64(dataEntry.block.CompressedSize)), float64(100.0*float64(dataEntry.block.UncompressedSize-dataEntry.block.CompressedSize)/float64(dataEntry.block.UncompressedSize)))
-		} else {
-			dataEntry.UnserializeHeader(dataFile.Reader)
-			if dataEntry.block == nil {
-				dataEntry.block = &core.HashboxBlock{}
-			}
-			dataEntry.block.UnserializeHeader(dataFile.Reader)
-			core.Log(core.LogTrace, "Block %x location %x:%x verified", ixEntry.blockID[:], dataFileNumber, dataOffset)
-		}
-		if dataEntry.block.BlockID.Compare(ixEntry.blockID) != 0 {
-			return fmt.Errorf("error reading block %x, metadata cache is pointing to block %x", ixEntry.blockID[:], dataEntry.block.BlockID[:])
-		}
+		})
+	}
 
-		if len(metaEntry.Links) > 0 && ixEntry.flags&entryFlagNoLinks == entryFlagNoLinks {
-			return fmt.Errorf("error reading block %x, index is marked having no links but the metadata cache has %d links", ixEntry.blockID[:], len(metaEntry.Links))
+	stack := slices.Clone(next)
+	slices.Reverse(stack)
+	for checked := 0; len(stack) > 0 && checked < checkAheadBlocks; {
+		ixEntry := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		// stacked twice when two blocks link to it before it is reached
+		if _, visited := c.verifiedBlocks[ixEntry.blockID]; visited || c.verdicts[ixEntry.blockID] != nil {
+			continue
 		}
-		if len(metaEntry.Links) == 0 && ixEntry.flags&entryFlagNoLinks == 0 {
-			return fmt.Errorf("error reading block %x, index is marked having links but the metadata cache has 0 links", ixEntry.blockID[:])
+		v := &verdict{ixEntry: ixEntry}
+		c.verdicts[ixEntry.blockID] = v
+		checked++
+		r := c.read(v)
+		if r == nil {
+			continue
 		}
-		if len(metaEntry.Links) != len(dataEntry.block.Links) {
+		links := c.unchecked(r.metaEntry.Links)
+		slices.Reverse(links)
+		stack = append(stack, links...)
+		reads <- r
+	}
+	close(reads)
+	workers.Wait()
+}
+
+// read reads the block of v for its check, or leaves the fault or crash on v.
+func (c *treeCheck) read(v *verdict) (r *blockRead) {
+	defer func() { v.crash = recover() }()
+	r, v.fault = c.store.readBlock(v.ixEntry, c.fullVerify)
+	if r != nil {
+		r.verdict = v
+	}
+	return r
+}
+
+func (store *Store) readBlock(ixEntry *StorageIXEntry, fullVerify bool) (*blockRead, error) {
+	metaFileNumber, metaOffset := ixEntry.location.Get()
+	metaEntry, err := store.readMetaEntry(metaFileNumber, metaOffset)
+	if err != nil {
+		return nil, err
+	}
+
+	dataFileNumber, dataOffset := metaEntry.location.Get()
+	dataFile := store.getNumberedFile(storageFileTypeData, dataFileNumber, false)
+	if dataFile == nil {
+		return nil, fmt.Errorf("error reading block from file %x, file does not exist", dataFileNumber)
+	}
+
+	r := &blockRead{metaEntry: metaEntry}
+	core.Log(core.LogTrace, "Read %x:%x block %x", dataFileNumber, dataOffset, ixEntry.blockID[:])
+	_, err = dataFile.Reader.Seek(dataOffset, io.SeekStart)
+	core.AbortOnError(err)
+	if fullVerify {
+		r.data.Unserialize(dataFile.Reader)
+	} else {
+		r.data.UnserializeHeader(dataFile.Reader)
+		r.data.block = &core.HashboxBlock{}
+		r.data.block.UnserializeHeader(dataFile.Reader)
+	}
+	return r, nil
+}
+
+func (r *blockRead) fault(fullVerify bool) error {
+	defer r.data.Release()
+	ixEntry, metaEntry, block := r.verdict.ixEntry, r.metaEntry, r.data.block
+	dataFileNumber, dataOffset := metaEntry.location.Get()
+
+	if block.BlockID.Compare(ixEntry.blockID) != 0 {
+		return fmt.Errorf("error reading block %x, metadata cache is pointing to block %x", ixEntry.blockID[:], block.BlockID[:])
+	}
+	if fullVerify {
+		block.UncompressData()
+		if !block.VerifyBlock() {
+			return fmt.Errorf("error reading block %x, content verification failed", ixEntry.blockID[:])
+		}
+		core.Log(core.LogTrace, "Block %x location %x:%x and content verified (%s, %.0f%% compr)", ixEntry.blockID[:], dataFileNumber, dataOffset, core.HumanSize(int64(block.CompressedSize)), float64(100.0*float64(block.UncompressedSize-block.CompressedSize)/float64(block.UncompressedSize)))
+	} else {
+		core.Log(core.LogTrace, "Block %x location %x:%x verified", ixEntry.blockID[:], dataFileNumber, dataOffset)
+	}
+
+	if len(metaEntry.Links) > 0 && ixEntry.flags&entryFlagNoLinks == entryFlagNoLinks {
+		return fmt.Errorf("error reading block %x, index is marked having no links but the metadata cache has %d links", ixEntry.blockID[:], len(metaEntry.Links))
+	}
+	if len(metaEntry.Links) == 0 && ixEntry.flags&entryFlagNoLinks == 0 {
+		return fmt.Errorf("error reading block %x, index is marked having links but the metadata cache has 0 links", ixEntry.blockID[:])
+	}
+	if len(metaEntry.Links) != len(block.Links) {
+		return fmt.Errorf("error reading block %x, metadata cache links mismatch", ixEntry.blockID[:])
+	}
+	for i := range metaEntry.Links {
+		if metaEntry.Links[i].Compare(block.Links[i]) != 0 {
 			return fmt.Errorf("error reading block %x, metadata cache links mismatch", ixEntry.blockID[:])
 		}
-		for i := range metaEntry.Links {
-			if metaEntry.Links[i].Compare(dataEntry.block.Links[i]) != 0 {
-				return fmt.Errorf("error reading block %x, metadata cache links mismatch", ixEntry.blockID[:])
-			}
-		}
+	}
+	return nil
+}
 
-		for _, r := range metaEntry.Links {
-			v, checked := verifiedBlocks[r]
-			if !checked {
-				rIX, _, _, err := store.readIXEntry(r)
-				if err != nil {
-					return fmt.Errorf("error in block %x, link %x does not exist", ixEntry.blockID[:], r[:])
-				}
-				if rIX.flags&entryFlagInvalid == entryFlagInvalid {
-					return fmt.Errorf("error in block %x, link %x is invalid", ixEntry.blockID[:], r[:])
-				}
-				if err := store.checkBlockFromIXEntry(rIX, verifiedBlocks, fullVerify, readOnly); err != nil {
-					return err
-				}
-			} else if !v {
-				return fmt.Errorf("error in block %x, link %x is invalid", ixEntry.blockID[:], r[:])
-			}
+// unchecked returns the index entries of the first checkAheadBlocks ids neither
+// visited nor checked ahead. One check ahead takes no more, and reading the rest
+// would read the remaining links of a block once per check ahead. It stops at an
+// id without a valid entry: the visit of its linking block fails there and visits
+// no link after it.
+func (c *treeCheck) unchecked(ids []core.Byte128) []*StorageIXEntry {
+	var entries []*StorageIXEntry
+	for _, id := range ids {
+		if len(entries) == checkAheadBlocks {
+			break
 		}
-		return nil
-	})()
+		if _, checked := c.verifiedBlocks[id]; checked || c.verdicts[id] != nil {
+			continue
+		}
+		ixEntry, _, _, err := c.store.readIXEntry(id)
+		if err != nil {
+			break
+		}
+		entries = append(entries, ixEntry)
+	}
+	return entries
+}
+
+func (c *treeCheck) visit(v *verdict) error {
+	if v.crash != nil {
+		panic(v.crash)
+	}
+	ixEntry := v.ixEntry
+	delete(c.verdicts, ixEntry.blockID)
+	err := v.fault
 	if err == nil {
-		verifiedBlocks[ixEntry.blockID] = true
+		err = c.checkLinks(ixEntry)
+	}
+	if err == nil {
+		c.verifiedBlocks[ixEntry.blockID] = true
 	} else {
-		verifiedBlocks[ixEntry.blockID] = false
-		if readOnly {
+		c.verifiedBlocks[ixEntry.blockID] = false
+		if c.readOnly {
 			core.Abort("%v", err)
 		} else {
 			core.Log(core.LogDebug, "%v", err)
-			store.InvalidateIXEntry(ixEntry.blockID)
+			c.store.InvalidateIXEntry(ixEntry.blockID)
 		}
 	}
 	return err
+}
+
+func (c *treeCheck) checkLinks(ixEntry *StorageIXEntry) error {
+	metaEntry, err := c.store.readMetaEntry(ixEntry.location.Get())
+	core.AbortOnError(err) // checkAhead has read it
+	for i, r := range metaEntry.Links {
+		v, checked := c.verifiedBlocks[r]
+		if !checked {
+			if c.verdicts[r] == nil {
+				c.checkAhead(c.unchecked(metaEntry.Links[i:]))
+			}
+			ahead := c.verdicts[r]
+			if ahead == nil {
+				return fmt.Errorf("error in block %x, link %x does not exist", ixEntry.blockID[:], r[:])
+			}
+			if err := c.visit(ahead); err != nil {
+				return err
+			}
+		} else if !v {
+			return fmt.Errorf("error in block %x, link %x is invalid", ixEntry.blockID[:], r[:])
+		}
+	}
+	return nil
+}
+
+func (store *Store) newTreeCheck(verifiedBlocks map[core.Byte128]bool, fullVerify bool, readOnly bool) *treeCheck {
+	return &treeCheck{store: store, verifiedBlocks: verifiedBlocks, verdicts: make(map[core.Byte128]*verdict), fullVerify: fullVerify, readOnly: readOnly}
 }
 
 func (store *Store) CheckBlockTree(blockID core.Byte128, verifiedBlocks map[core.Byte128]bool, fullVerify bool, readOnly bool) error {
@@ -348,11 +481,34 @@ func (store *Store) CheckBlockTree(blockID core.Byte128, verifiedBlocks map[core
 	if err != nil {
 		return err
 	}
-	return store.checkBlockFromIXEntry(ixEntry, verifiedBlocks, fullVerify, readOnly)
+	// the index entry of a block found invalid was invalidated, failing the read above, or the run aborted
+	if v, checked := verifiedBlocks[blockID]; checked {
+		core.ASSERT(v, "Block %x was previously marked invalid", blockID[:])
+		return nil // a dataset state sharing its root with one checked before
+	}
+	c := store.newTreeCheck(verifiedBlocks, fullVerify, readOnly)
+	c.checkAhead([]*StorageIXEntry{ixEntry})
+	return c.visit(c.verdicts[blockID])
 }
 
 func (store *Store) CheckIndexes(verifiedBlocks map[core.Byte128]bool, fullVerify bool, readOnly bool) {
 	var ixEntry StorageIXEntry
+	c := store.newTreeCheck(verifiedBlocks, fullVerify, readOnly)
+	var pending []*StorageIXEntry
+	visitPending := func() {
+		for i, e := range pending {
+			// an earlier one may have linked to it
+			if _, checked := verifiedBlocks[e.blockID]; !checked {
+				if c.verdicts[e.blockID] == nil {
+					c.checkAhead(pending[i:])
+				}
+				if err := c.visit(c.verdicts[e.blockID]); err != nil {
+					core.Log(core.LogWarning, "Block tree for %x was marked invalid: %v", e.blockID[:], err)
+				}
+			}
+		}
+		pending = pending[:0]
+	}
 
 	for ixFileNumber := int32(0); ; ixFileNumber++ {
 		ixFile := store.getNumberedFile(storageFileTypeIndex, ixFileNumber, false)
@@ -391,8 +547,10 @@ func (store *Store) CheckIndexes(verifiedBlocks map[core.Byte128]bool, fullVerif
 
 					v, checked := verifiedBlocks[ixEntry.blockID]
 					if !checked {
-						if err := store.checkBlockFromIXEntry(&ixEntry, verifiedBlocks, fullVerify, readOnly); err != nil {
-							core.Log(core.LogWarning, "Block tree for %x was marked invalid: %v", ixEntry.blockID[:], err)
+						e := ixEntry
+						pending = append(pending, &e)
+						if len(pending) == checkAheadBlocks {
+							visitPending()
 						}
 					} else {
 						core.ASSERT(v, "Block %x was previously marked invalid", ixEntry.blockID[:])
@@ -405,6 +563,7 @@ func (store *Store) CheckIndexes(verifiedBlocks map[core.Byte128]bool, fullVerif
 					fmt.Printf("%d%%\r", lastProgress)
 				}
 			}
+			visitPending()
 		}()
 	}
 }
