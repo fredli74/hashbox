@@ -27,6 +27,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -236,7 +237,10 @@ type BackupSession struct {
 	ShowProgress bool
 	Paint        bool
 
-	Client   *core.Client
+	mutex       sync.Mutex // Client and interrupted, against the signal handler; only Connect and Close write Client
+	Client      *core.Client
+	interrupted bool
+
 	State    *core.DatasetState
 	Start    time.Time
 	Progress time.Time
@@ -287,20 +291,39 @@ func (session *BackupSession) Connect() *core.Client {
 		client.ThreadMax = SendingQueueThreads
 	}
 	client.EnablePaint = session.Paint
+	session.mutex.Lock()
 	session.Client = client
-	return session.Client
+	session.mutex.Unlock()
+	return client
 }
+
+// Close closes the client of Connect. After an interrupt it raises the exit, once the deferred work above it,
+// such as saving the resume cache, has run.
 func (session *BackupSession) Close(polite bool) {
-	if session.reference != nil {
-		session.reference.Close()
-		session.reference = nil
-	}
-	if session.Client != nil {
-		session.Client.Close(polite)
-		session.Client = nil
-	}
+	session.mutex.Lock()
+	client := session.Client
+	session.Client = nil
+	interrupted := session.interrupted
+	session.mutex.Unlock()
+	client.Close(polite)
 
 	core.Log(core.LogTrace, "Disconnected from %s", session.ServerString)
+	if interrupted {
+		panic(exitError{errors.New("interrupted"), 2})
+	}
+}
+
+// interrupt is the signal handler's: it closes the client, so the session's own goroutine fails its next client
+// call and unwinds through Close. Without a client, or on a second signal, it exits at once. The client closes
+// on its own goroutine, a Close waiting on a dial must not keep the handler from the second signal.
+func (session *BackupSession) interrupt() {
+	session.mutex.Lock()
+	defer session.mutex.Unlock()
+	if session.Client == nil || session.interrupted {
+		os.Exit(2)
+	}
+	session.interrupted = true
+	go session.Client.Close(false)
 }
 
 func (session *BackupSession) Log(format string, a ...interface{}) {
@@ -800,17 +823,10 @@ func main() {
 	})
 
 	signalchan := make(chan os.Signal, 1)
-	defer close(signalchan)
 	signal.Notify(signalchan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		for range signalchan {
-			if session != nil {
-				session.Close(false)
-			}
-			if lockFile != nil {
-				lockFile.Unlock()
-			}
-			os.Exit(2)
+			session.interrupt()
 		}
 	}()
 
