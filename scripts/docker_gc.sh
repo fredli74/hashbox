@@ -16,7 +16,7 @@ run_logged() {
 }
 
 echo "Stopping hashbox..."
-docker compose stop hashbox || true
+docker compose stop hashbox
 echo "Running GC..."
 gc_status=0
 run_logged gc docker compose run --rm hashbox -loglevel=4 -compact gc || gc_status=$?
