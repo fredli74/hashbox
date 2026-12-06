@@ -8,6 +8,7 @@ package lockablefile
 
 import (
 	"os"
+	"path/filepath"
 
 	"github.com/fredli74/hashbox/pkg/core"
 )
@@ -39,6 +40,20 @@ func OpenFile(path string, flag int, perm os.FileMode) (*LockableFile, error) {
 		return nil, err
 	}
 	return &LockableFile{File: f}, nil
+}
+
+// LockStore takes an exclusive lock on hashbox.lck in the store's data directory without waiting,
+// held until Close, so a second server, gc, recover or hashbox-util writer aborts instead of
+// writing beside it, also from another container sharing the directory. The kernel releases the
+// lock when the holder exits, so a crash leaves no stale lock and the file is never removed.
+func LockStore(dataDir string) *LockableFile {
+	path := filepath.Join(dataDir, "hashbox.lck")
+	l, err := OpenFile(path, os.O_RDWR|os.O_CREATE, 0o666)
+	core.AbortOnError(err)
+	if !l.TryLock() {
+		core.Abort("%s is locked by another process", path)
+	}
+	return l
 }
 
 // Close releases any lock (via close) and closes the file.

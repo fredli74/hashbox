@@ -7,14 +7,11 @@ require (
 	github.com/fredli74/cmdparser v0.0.0-20261114130652-6de3b1c30086
 	github.com/fredli74/hashbox/pkg/accountdb v0.0.0-00010101000000-000000000000
 	github.com/fredli74/hashbox/pkg/core v0.0.0-00010101000000-000000000000
+	github.com/fredli74/hashbox/pkg/lockablefile v0.0.0-00010101000000-000000000000
 	github.com/fredli74/hashbox/pkg/storagedb v0.0.0-00010101000000-000000000000
-	github.com/fredli74/lockfile v0.0.0-20180308112638-92f5e1efe5d6
 )
 
-require (
-	github.com/fredli74/hashbox/pkg/lockablefile v0.0.0-00010101000000-000000000000 // indirect
-	golang.org/x/sys v0.21.0 // indirect
-)
+require golang.org/x/sys v0.21.0 // indirect
 
 replace (
 	github.com/fredli74/hashbox/pkg/accountdb => ../pkg/accountdb

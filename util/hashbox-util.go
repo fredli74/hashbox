@@ -10,6 +10,7 @@ import (
 
 	cmd "github.com/fredli74/cmdparser"
 	"github.com/fredli74/hashbox/pkg/core"
+	"github.com/fredli74/hashbox/pkg/lockablefile"
 )
 
 var (
@@ -88,6 +89,7 @@ func main() {
 		if len(cmd.Args) < 3 {
 			core.Abort("account required")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		newCommandSet(datDirectory, idxDirectory).deleteAccount(cmd.Args[2])
 	})
 
@@ -103,6 +105,7 @@ func main() {
 		if len(cmd.Args) < 5 {
 			core.Abort("srcAccount srcDataset dstAccount required")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		dstDataset := cmd.Args[3]
 		if len(cmd.Args) >= 6 {
 			dstDataset = cmd.Args[5]
@@ -114,6 +117,7 @@ func main() {
 		if len(cmd.Args) < 4 {
 			core.Abort("account and at least one dataset required")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		accountName := cmd.Args[2]
 		datasets := cmd.Args[3:]
 		cmds := newCommandSet(datDirectory, idxDirectory)
@@ -141,6 +145,7 @@ func main() {
 		if len(cmd.Args) < 5 {
 			core.Abort("account, dataset, and at least one stateID required")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		newCommandSet(datDirectory, idxDirectory).deleteStates(cmd.Args[2], cmd.Args[3], cmd.Args[4:])
 	})
 
@@ -148,6 +153,7 @@ func main() {
 		if len(cmd.Args) < 4 {
 			core.Abort("account and dataset required")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		newCommandSet(datDirectory, idxDirectory).purgeStates(cmd.Args[2], cmd.Args[3])
 	})
 
@@ -171,6 +177,7 @@ func main() {
 		if len(cmd.Args) > 3 {
 			core.Abort("rebuild-db accepts at most one account")
 		}
+		defer lockablefile.LockStore(datDirectory).Close()
 		account := ""
 		if len(cmd.Args) == 3 {
 			account = cmd.Args[2]

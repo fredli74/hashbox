@@ -274,6 +274,11 @@ func (session *BackupSession) storePath(path string, toplevel bool) (entry *File
 			session.LogVerbose("Skipping (ignore %s) %s", pattern, path)
 			return nil, nil
 		}
+		// by identity, the walk may reach it under another path; Name first, as SameFile opens the file on Windows
+		if info != nil && session.lockInfo != nil && info.Name() == session.lockInfo.Name() && os.SameFile(info, session.lockInfo) {
+			session.LogVerbose("Skipping (pid file) %s", path)
+			return nil, nil
+		}
 		if err != nil {
 			return nil, err
 		}

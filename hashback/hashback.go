@@ -13,7 +13,7 @@ import (
 	"github.com/fredli74/bytearray"
 	cmd "github.com/fredli74/cmdparser"
 	"github.com/fredli74/hashbox/pkg/core"
-	"github.com/fredli74/lockfile"
+	"github.com/fredli74/hashbox/pkg/lockablefile"
 
 	"bytes"
 	"crypto/aes"
@@ -257,6 +257,7 @@ type BackupSession struct {
 	errorCounts map[string]int
 
 	ignoreList []ignoreEntry
+	lockInfo   os.FileInfo // the -pid lock file, never read: closing a read of it drops its fcntl lock
 	reference  *referenceEngine
 }
 
@@ -393,14 +394,9 @@ func errorIsAny(err error, targets ...error) bool {
 func main() {
 	bytearray.EnableAutoGC(60, 74)
 
-	var lockFile *lockfile.LockFile
-
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Println(core.Escape(fmt.Sprint(r))) // may carry names from the backup
-			if lockFile != nil {
-				lockFile.Unlock()
-			}
 			if e, ok := r.(exitError); ok {
 				os.Exit(e.code)
 			}
@@ -647,13 +643,19 @@ func main() {
 		session.Log(cmd.Title)
 
 		if pidName != "" {
-			var err error
-			if lockFile, err = lockfile.Lock(pidName); err != nil {
-				fmt.Println(err)
+			// A kernel lock: a crashed backup leaves no stale lock that a reused PID would keep held.
+			lockFile, err := lockablefile.OpenFile(pidName, os.O_RDWR|os.O_CREATE, 0o666)
+			core.AbortOnError(err)
+			if !lockFile.TryLock() {
+				fmt.Printf("%s is locked by another backup\n", pidName)
 				os.Exit(0)
-			} else {
-				defer lockFile.Unlock()
 			}
+			core.AbortOnError(lockFile.Truncate(0))
+			_, err = fmt.Fprintf(lockFile, "%d\n", os.Getpid())
+			core.AbortOnError(err)
+			defer lockFile.Close()
+			session.lockInfo, err = lockFile.Stat()
+			core.AbortOnError(err)
 		}
 
 		var latestBackup uint64

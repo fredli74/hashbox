@@ -28,8 +28,8 @@ import (
 	cmd "github.com/fredli74/cmdparser"
 	"github.com/fredli74/hashbox/pkg/accountdb"
 	"github.com/fredli74/hashbox/pkg/core"
+	"github.com/fredli74/hashbox/pkg/lockablefile"
 	"github.com/fredli74/hashbox/pkg/storagedb"
-	"github.com/fredli74/lockfile"
 )
 
 var Version = "(dev-build)"
@@ -264,11 +264,7 @@ func run() (returnValue int) {
 	cmd.Command("", "", func() { // Default
 		serverAddr := net.TCPAddr{IP: nil, Port: int(serverPort), Zone: ""}
 
-		if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
-			core.Abort("%v", err)
-		} else {
-			defer lock.Unlock()
-		}
+		defer lockablefile.LockStore(datDirectory).Close()
 
 		accountHandler = NewAccountHandler()
 		defer accountHandler.Close()
@@ -327,11 +323,7 @@ func run() (returnValue int) {
 	// TODO: This is a temporary hack to allow creation of hashback users on the server side
 	// It should be an interface to an adminsitrative tool instead
 	cmd.Command("adduser", "<username> <password>", func() {
-		if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
-			core.Abort("%v", err)
-		} else {
-			defer lock.Unlock()
-		}
+		defer lockablefile.LockStore(datDirectory).Close()
 
 		accountHandler = NewAccountHandler()
 		defer accountHandler.Close()
@@ -373,11 +365,7 @@ func run() (returnValue int) {
 	cmd.BoolOption("force", "gc", "Ignore invalid datasets and force a garbage collect", &optGcForce, cmd.Standard)
 	cmd.IntOption("threshold", "gc", "<percentage>", "Compact minimum dead space threshold", &optGcDeadSkip, cmd.Standard)
 	cmd.Command("gc", "", func() {
-		if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
-			core.Abort("%v", err)
-		} else {
-			defer lock.Unlock()
-		}
+		defer lockablefile.LockStore(datDirectory).Close()
 
 		accountHandler = NewAccountHandler()
 		defer accountHandler.Close()
@@ -420,11 +408,7 @@ func run() (returnValue int) {
 			core.Log(core.LogInfo, "Stopping after file #%d (%08x)", endfile, endfile)
 		}
 
-		if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
-			core.Abort("%v", err)
-		} else {
-			defer lock.Unlock()
-		}
+		defer lockablefile.LockStore(datDirectory).Close()
 
 		accountHandler = NewAccountHandler()
 		defer accountHandler.Close()
@@ -456,11 +440,7 @@ func run() (returnValue int) {
 	cmd.Command("verify", "", func() {
 		readOnly := !optInvalidate
 		if !readOnly {
-			if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
-				core.Abort("%v", err)
-			} else {
-				defer lock.Unlock()
-			}
+			defer lockablefile.LockStore(datDirectory).Close()
 		}
 
 		accountHandler = NewAccountHandler()

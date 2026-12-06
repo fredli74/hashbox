@@ -21,7 +21,6 @@ Hashbox is a cross-platform, general-purpose data block storage system with an e
 - **Core libraries:**
   - `github.com/fredli74/bytearray` - Byte array handling
   - `github.com/fredli74/cmdparser` - Command-line parsing
-  - `github.com/fredli74/lockfile` - File locking
 - **Compression:** zlib (built-in)
 - **Build system:** Shell scripts in `scripts/` directory
 - **Testing:** Go's built-in testing framework

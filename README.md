@@ -74,7 +74,7 @@ Recover will go through all data files and rebuild index and meta data. Optional
 
 **Hashbox Util**
 
-`hashbox-util` lists and manages accounts, datasets and states directly on the server's data directory, and syncs to another server. The commands that change accounts, datasets or states (marked "server stopped" in its help) must only be run with the server stopped, or backups that finish meanwhile can be lost. The listing commands and `sync` are safe while the server runs.
+`hashbox-util` lists and manages accounts, datasets and states directly on the server's data directory, and syncs to another server. The commands that change accounts, datasets or states (marked "server stopped" in its help) must only be run with the server stopped, or backups that finish meanwhile can be lost. They take the store lock and refuse to run while another store writer (the server, gc, recover, adduser or verify -invalidate) holds it. Run them as the server's user: `hashbox.lck` stays in the data directory, like the data and index files, and the server must open it read-write, which fails once another user created it. The listing commands and `sync` are safe while the server runs.
 
 
 ## Hashbox Backup Client (Hashback) ##
@@ -120,7 +120,7 @@ Additional backup options:
 * `-verbose` - Enable verbose output
 * `-progress` - Show progress information
 * `-paint` - Draw symbols for each block operation (* = uploaded, - = skipped, space = unchanged)
-* `-pid=<filename>` - Create a PID/lock file to prevent multiple simultaneous backups
+* `-pid=<filename>` - Create a PID/lock file to prevent simultaneous backups: a backup started while another one holds it exits without backing up. The file is left out of the backup. The lock is held by the kernel, so a crashed backup leaves no stale lock
 
 
 **Run continuous backup**
