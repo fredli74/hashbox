@@ -63,6 +63,7 @@ type Client struct {
 
 	// mutex protected
 	dispatchMutex  sync.Mutex
+	queueChanged   *sync.Cond // on dispatchMutex, wakes the send workers and StoreBlock
 	blockQueueMap  map[Byte128]*blockQueueEntry
 	blockQueueList []*blockQueueEntry
 
@@ -100,6 +101,8 @@ func NewClient(address string, account string, accesskey Byte128) *Client {
 		dispatchChannel:   make(chan *messageDispatch, 1024),
 		blockWriteChannel: make(chan *messageDispatch, maxInFlight),
 	}
+
+	client.queueChanged = sync.NewCond(&client.dispatchMutex)
 
 	if address != "" {
 		client.Connect()
@@ -139,6 +142,7 @@ func (c *Client) Close(polite bool) {
 		c.closing.Store(true)
 		close(c.dispatchChannel)
 		close(c.blockWriteChannel)
+		c.queueChanged.Broadcast()
 	}
 	c.dispatchMutex.Unlock()
 
@@ -162,15 +166,10 @@ type blockQueueEntry struct {
 	block *HashboxBlock
 }
 
-// queueBlock returns false while the queue is full. A block larger than QueueMax is let into an empty queue, nothing
-// else would ever make room for it.
-func (c *Client) queueBlock(block *HashboxBlock) bool {
-	c.dispatchMutex.Lock()
-	if c.blockQueueMap[block.BlockID] != nil {
-		c.dispatchMutex.Unlock()
-		Abort("ASSERT! Block %x already in queue", block.BlockID)
-	}
-
+// queueBlock queues a block that is not in the queue, it returns nil while the queue is full. A block larger than
+// QueueMax is let into an empty queue, nothing else would ever make room for it. Called with dispatchMutex held.
+func (c *Client) queueBlock(block *HashboxBlock) *blockQueueEntry {
+	ASSERT(c.blockQueueMap[block.BlockID] == nil, "ASSERT! Block %x already in queue", block.BlockID)
 	var size int64
 	if block.Compressed {
 		size = bytearray.ChunkQuantize(int64(block.CompressedSize))
@@ -178,8 +177,7 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 		size = bytearray.ChunkQuantize(int64(block.UncompressedSize))
 	}
 	if len(c.blockQueueList) > 0 && atomic.LoadInt64(&c.blockQueueSize)+size > c.QueueMax {
-		c.dispatchMutex.Unlock()
-		return false // Queue full, retry later
+		return nil
 	}
 
 	entry := &blockQueueEntry{state: int32(blockStateNew), block: block}
@@ -254,15 +252,19 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 						delete(c.blockQueueMap, entry.block.BlockID)
 						c.blockQueueList = append(c.blockQueueList[:i], c.blockQueueList[i+1:]...)
 						atomic.AddInt32(&c.blockQueueLen, -1)
-						i-- // adjust index
+						c.queueChanged.Broadcast() // StoreBlock may have room now
+						i--                        // adjust index
 					default:
 						Abort("ASSERT! Invalid state %d for blockQueue entry", entry.state)
 					}
 				}
-				if workItem == nil && (len(c.blockQueueList) == 0 || c.closing.Load()) {
-					done = true
-					c.sendworkers--
-					//						fmt.Println("worker stopping")
+				if workItem == nil {
+					if len(c.blockQueueList) == 0 || c.closing.Load() {
+						done = true
+						c.sendworkers--
+					} else { // every change that makes work is broadcast: a reply (one comes for each block the writer drains), a compression, Close
+						c.queueChanged.Wait()
+					}
 				}
 				c.dispatchMutex.Unlock()
 
@@ -276,17 +278,14 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 					c.dispatchMutex.Lock()
 					ASSERT(workItem.state == blockStateProcessing, "ASSERT! Invalid state %d for blockQueue entry", workItem.state)
 					workItem.state = blockStateProcessed
+					c.queueChanged.Broadcast()
 					c.dispatchMutex.Unlock()
-				} else {
-					time.Sleep(25 * time.Millisecond)
 				}
 			}
 		}()
 	}
 
-	c.dispatchMutex.Unlock()
-	c.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{BlockID: block.BlockID}, nil, entry)
-	return true
+	return entry
 }
 
 func (c *Client) handshake(connection *TimeoutConn) {
@@ -373,6 +372,7 @@ func (c *Client) handleReply(incoming *ProtocolMessage, outgoing *messageDispatc
 		}
 		q.state = blockStateCompleted
 	}
+	c.queueChanged.Broadcast()
 	c.dispatchMutex.Unlock()
 }
 
@@ -464,9 +464,15 @@ func (c *Client) streamConnection() (closed bool) {
 		}
 		<-exited
 	}()
+	// Messages are buffered into shared writes, and flushed before the sender waits: a reply the reader
+	// waits for may belong to a buffered message.
+	writer := bufio.NewWriter(connection)
 	// a token is handed to the reader after each write, a full channel holds the sender back
 	send := func(outgoing *messageDispatch) {
-		WriteMessage(connection, outgoing.msg)
+		WriteMessage(writer, outgoing.msg)
+		if len(pending) == cap(pending) {
+			AbortOnError(writer.Flush())
+		}
 		select {
 		case pending <- struct{}{}:
 		case r := <-failed:
@@ -481,6 +487,9 @@ func (c *Client) streamConnection() (closed bool) {
 		send(outgoing)
 	}
 	for {
+		if len(c.dispatchChannel) == 0 && len(c.blockWriteChannel) == 0 { // only this goroutine drains them
+			AbortOnError(writer.Flush())
+		}
 		outgoing, ok := c.nextOutgoing(failed)
 		if !ok {
 			return true
@@ -641,9 +650,9 @@ func (c *Client) StoreData(dataType byte, data bytearray.ByteArray, links []Byte
 
 // StoreBlock is blocking if the block queue is full
 func (c *Client) StoreBlock(block *HashboxBlock) Byte128 {
-	// Add the block to the io queue
-	for queued := false; !queued; {
-		c.dispatchMutex.Lock()
+	c.dispatchMutex.Lock()
+	var entry *blockQueueEntry
+	for entry == nil {
 		if c.closing.Load() {
 			c.dispatchMutex.Unlock()
 			panic(errors.New("connection closed"))
@@ -654,13 +663,13 @@ func (c *Client) StoreBlock(block *HashboxBlock) Byte128 {
 			block.Release()
 			return block.BlockID
 		}
-		c.dispatchMutex.Unlock()
-		// Try to queue the block
-		queued = c.queueBlock(block)
-		if !queued {
-			time.Sleep(25 * time.Millisecond)
+		entry = c.queueBlock(block)
+		if entry == nil {
+			c.queueChanged.Wait()
 		}
 	}
+	c.dispatchMutex.Unlock()
+	c.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{BlockID: block.BlockID}, nil, entry)
 	return block.BlockID
 }
 func (c *Client) ReadBlock(blockID Byte128) *HashboxBlock {
