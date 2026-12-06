@@ -63,6 +63,18 @@ func TestDispatchRacingClose(t *testing.T) {
 	<-dispatched
 }
 
+// A message dispatched after Close raises the close error instead of being dropped.
+func TestDispatchAfterClose(t *testing.T) {
+	client := pipeClient(func(server net.Conn) { _, _ = io.Copy(io.Discard, server) })
+	client.Close(false)
+	defer func() {
+		if _, ok := recover().(RemoteError); !ok {
+			t.Error("a dispatch after Close did not raise the close error")
+		}
+	}()
+	client.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{}, nil, nil)
+}
+
 type countingConn struct {
 	net.Conn
 	writes *atomic.Int32
@@ -138,6 +150,69 @@ func TestStoreBlockWakesWaiters(t *testing.T) {
 	}
 }
 
+// refuseAll answers every message with a server error, until the connection closes.
+func refuseAll(server net.Conn) {
+	defer func() { _ = recover() }() // the client closed the connection
+	for {
+		msg := ReadMessage(server)
+		WriteMessage(server, &ProtocolMessage{Num: msg.Num, Type: MsgTypeError & MsgTypeServerMask, Data: &MsgServerError{ErrorMessage: "refused"}})
+	}
+}
+
+// A fatal connection error reaches a caller waiting for the queue to drain.
+func TestFatalErrorReachesDone(t *testing.T) {
+	client := pipeClient(refuseAll)
+	var data bytearray.ByteArray
+	_, _ = data.Write([]byte("block"))
+	client.StoreData(BlockDataTypeRaw, data, nil)
+	defer client.Close(false)
+	defer func() {
+		if _, ok := recover().(RemoteError); !ok {
+			t.Error("Done did not raise the connection error")
+		}
+	}()
+	for deadline := time.Now().Add(5 * time.Second); !client.Done(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("Done still waits after the connection failed")
+		}
+	}
+}
+
+// A fatal connection error wakes a StoreBlock waiting for room with the error, and stops the send workers.
+func TestFatalErrorWakesWaiters(t *testing.T) {
+	client := pipeClient(refuseAll)
+	client.QueueMax = bytearray.ChunkQuantize(1) // room for one block, the second waits for it
+	defer client.Close(false)
+	raised := make(chan any, 1)
+	go func() {
+		defer func() { raised <- recover() }()
+		for i := range 2 {
+			var data bytearray.ByteArray
+			_, _ = data.Write([]byte{byte(i)})
+			client.StoreData(BlockDataTypeRaw, data, nil)
+		}
+	}()
+	select {
+	case r := <-raised:
+		if _, ok := r.(RemoteError); !ok {
+			t.Fatalf("StoreBlock raised %v, not the connection error", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StoreBlock still waits after the connection failed")
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		client.dispatchMutex.Lock()
+		workers := client.sendworkers
+		client.dispatchMutex.Unlock()
+		if workers == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d send workers still wait after the connection failed", workers)
+		}
+	}
+}
+
 // A block larger than the whole queue is still stored, alone.
 func TestStoreBlockLargerThanQueue(t *testing.T) {
 	client := pipeClient(serveBlocks)
@@ -160,5 +235,134 @@ func TestStoreBlockLargerThanQueue(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("StoreBlock still waits for room the queue can never have")
+	}
+}
+
+// A call still waiting for its reply when the client closes is released with an error.
+func TestCloseReleasesWaiter(t *testing.T) {
+	received := make(chan struct{})
+	client := pipeClient(func(server net.Conn) {
+		ReadMessage(server)
+		close(received)
+		_, _ = io.Copy(io.Discard, server) // never answers
+	})
+	raised := make(chan any, 1)
+	go func() {
+		defer func() { raised <- recover() }()
+		client.GetAccountInfo()
+	}()
+	<-received
+	client.Close(false)
+	select {
+	case r := <-raised:
+		if _, ok := r.(RemoteError); !ok {
+			t.Fatalf("the waiting call raised %v, not a RemoteError", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting call still waits after Close")
+	}
+}
+
+// A Close that waits for its Goodbye reply overlaps a second Close without closing anything twice.
+func TestOverlappingClose(t *testing.T) {
+	received := make(chan struct{})
+	client := pipeClient(func(server net.Conn) {
+		ReadMessage(server)
+		close(received)
+		_, _ = io.Copy(io.Discard, server) // never answers
+	})
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		client.Close(true)
+	}()
+	<-received
+	client.Close(false)
+	<-closed
+}
+
+// A polite Close sends its Goodbye behind the block writes already handed to the writer, the server reads nothing after it.
+func TestGoodbyeFollowsQueuedWrites(t *testing.T) {
+	release := make(chan struct{})
+	order := make(chan uint32, 3)
+	client := pipeClient(func(server net.Conn) {
+		defer func() { _ = recover() }() // the client closed the connection
+		<-release                        // the writer blocks on the first message until everything is queued
+		for {
+			msg := ReadMessage(server)
+			order <- msg.Type
+			msg.Release()
+			if msg.Type == MsgTypeGoodbye {
+				WriteMessage(server, &ProtocolMessage{Num: msg.Num, Type: MsgTypeGoodbye & MsgTypeServerMask})
+				return
+			}
+			WriteMessage(server, &ProtocolMessage{Num: msg.Num, Type: MsgTypeAcknowledgeBlock & MsgTypeServerMask, Data: &MsgServerAcknowledgeBlock{}})
+		}
+	})
+	client.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{}, nil, nil)
+	var data bytearray.ByteArray
+	_, _ = data.Write([]byte("block"))
+	block := NewHashboxBlock(BlockDataTypeRaw, data, nil)
+	defer block.Release()
+	for len(client.dispatchChannel) > 0 { // the writer holds the first message
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(10 * time.Millisecond) // and waits in its flush
+	client.blockWriteChannel <- &messageDispatch{msg: &ProtocolMessage{Type: MsgTypeWriteBlock, Data: &MsgClientWriteBlock{Block: block}}}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		client.Close(true)
+	}()
+	// the write and the Goodbye wait for the writer, unless it was not yet in its flush
+	for deadline := time.Now().Add(time.Second); len(client.dispatchChannel)+len(client.blockWriteChannel) < 2 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	<-closed
+	close(order)
+	var types []uint32
+	for msgType := range order {
+		types = append(types, msgType)
+	}
+	if len(types) != 3 || types[1] != MsgTypeWriteBlock || types[2] != MsgTypeGoodbye {
+		t.Errorf("the server read %x, the block write was not before the Goodbye", types)
+	}
+}
+
+// Close while the client reconnects returns without a data race on the connection being replaced.
+func TestCloseDuringReconnect(t *testing.T) {
+	client := pipeClient(func(server net.Conn) {
+		ReadMessage(server)
+		_ = server.Close() // the connection is lost, the client retries
+	})
+	client.ServerAddress = "127.0.0.1:1" // refused, every retry fails
+	client.RetryWait = time.Millisecond
+	client.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{}, nil, nil)
+	time.Sleep(50 * time.Millisecond)
+	client.Close(false)
+}
+
+// Close, polite or not, does not wait out the pause before a reconnect.
+func TestCloseWakesRetryWait(t *testing.T) {
+	for _, polite := range []bool{false, true} {
+		client := pipeClient(func(server net.Conn) {
+			ReadMessage(server)
+			_ = server.Close() // the connection is lost, the client waits to retry
+		})
+		client.ServerAddress = "127.0.0.1:1"
+		client.RetryWait = time.Hour
+		client.dispatchMessage(MsgTypeAllocateBlock, &MsgClientAllocateBlock{}, nil, nil)
+		time.Sleep(50 * time.Millisecond)
+		closed := make(chan struct{})
+		go func() {
+			defer close(closed)
+			client.Close(polite)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("Close(%v) still waits for the reconnect", polite)
+		}
 	}
 }

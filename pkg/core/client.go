@@ -48,7 +48,7 @@ type Client struct {
 	AccessKey Byte128 // = hmac^20000( AccountName "*ACCESS*KEY*PAD*", md5( password ))
 
 	ServerAddress string
-	connection    *TimeoutConn
+	connection    *TimeoutConn // ioHandler's own, it is replaced under dispatchMutex, where Close takes it to close
 
 	wg          sync.WaitGroup
 	EnablePaint bool
@@ -59,7 +59,7 @@ type Client struct {
 	RetryWait  time.Duration // interval between retries
 	retryCount int           // total retries this session
 
-	closing atomic.Bool // set under dispatchMutex together with closing the channels, read anywhere
+	closing chan struct{} // closed under dispatchMutex when Close starts, see isClosing
 
 	// mutex protected
 	dispatchMutex  sync.Mutex
@@ -69,8 +69,8 @@ type Client struct {
 
 	dispatchChannel   chan *messageDispatch // input to goroutine; buffered list of outgoing messages to dispatch
 	blockWriteChannel chan *messageDispatch // input to goroutine; blocks handed over in queue order
-	errorChannel      chan error            // output from goroutine; ioHandler encountered an error
-	lastError         error                 // last error encountered
+	errorChannel      chan struct{}         // closed when the client stops, see stop; the writer stops on it
+	lastError         error                 // why the client stopped: a fatal error or Close
 
 	inflightMutex sync.Mutex
 	inflight      []*messageDispatch // numbered and waiting for a reply, in send order, resent after a reconnect
@@ -100,6 +100,7 @@ func NewClient(address string, account string, accesskey Byte128) *Client {
 
 		dispatchChannel:   make(chan *messageDispatch, 1024),
 		blockWriteChannel: make(chan *messageDispatch, maxInFlight),
+		closing:           make(chan struct{}),
 	}
 
 	client.queueChanged = sync.NewCond(&client.dispatchMutex)
@@ -107,7 +108,7 @@ func NewClient(address string, account string, accesskey Byte128) *Client {
 	if address != "" {
 		client.Connect()
 	}
-	client.errorChannel = make(chan error, 1)
+	client.errorChannel = make(chan struct{})
 	client.wg.Add(1)
 	go client.ioHandler()
 
@@ -123,31 +124,61 @@ func (c *Client) Paint(what string) {
 	}
 }
 
+var errClientClosed = errors.New("client closed")
+
+func (c *Client) isClosing() bool {
+	select {
+	case <-c.closing:
+		return true
+	default:
+		return false
+	}
+}
+
+// stop releases everything that waits on the client with err: a waiting reply, StoreBlock and the send workers.
+// The first err stays, a panic after Close is part of closing. Called with dispatchMutex held.
+func (c *Client) stop(err error) {
+	if c.lastError != nil {
+		return
+	}
+	c.lastError = RemoteError{err}
+	c.queueChanged.Broadcast()
+	close(c.errorChannel)
+}
+
+// Close stops the client. A polite Close first sends Goodbye as the last message, behind the blocks already handed
+// to the writer, and waits for its reply: the server reads nothing after a Goodbye.
 func (c *Client) Close(polite bool) {
 	c.dispatchMutex.Lock()
-	if !c.closing.Load() {
-		if polite {
-			c.dispatchMutex.Unlock()
-			func() {
-				defer func() {
-					r := recover()
-					if r != nil {
-						Log(LogDebug, "Error sending Goodbye message to server (%v)", r)
-					}
-				}()
-				c.dispatchAndWait(MsgTypeGoodbye, nil)
-			}()
-			c.dispatchMutex.Lock()
-		}
-		c.closing.Store(true)
-		close(c.dispatchChannel)
-		close(c.blockWriteChannel)
-		c.queueChanged.Broadcast()
+	wasClosing := c.isClosing()
+	if !wasClosing {
+		close(c.closing) // no message or block write is queued from here
 	}
 	c.dispatchMutex.Unlock()
+	if polite && !wasClosing {
+		func() {
+			defer func() {
+				r := recover()
+				if r != nil {
+					Log(LogDebug, "Error sending Goodbye message to server (%v)", r)
+				}
+			}()
+			waiter := make(chan *ProtocolMessage, 1)
+			select {
+			case c.blockWriteChannel <- &messageDispatch{msg: &ProtocolMessage{Type: MsgTypeGoodbye}, returnChannel: waiter}:
+			case <-c.errorChannel:
+				panic(c.lastError)
+			}
+			c.waitReply(waiter)
+		}()
+	}
+	c.dispatchMutex.Lock()
+	c.stop(errClientClosed) // another Close may have stopped it while this one waited for its Goodbye
+	connection := c.connection
+	c.dispatchMutex.Unlock()
 
-	if connection := c.connection; connection != nil {
-		_ = connection.Close() // wakes a blocking read, the connection may already be closed after an error
+	if connection != nil {
+		_ = connection.Close() // wakes a blocking read or write, the connection may already be closed after an error
 	}
 	c.wg.Wait()
 }
@@ -191,24 +222,6 @@ func (c *Client) queueBlock(block *HashboxBlock) *blockQueueEntry {
 	if c.sendworkers < 1 || c.sendworkers < c.ThreadMax {
 		c.sendworkers++
 		go func() {
-			defer func() { // a panic was raised inside the goroutine
-				if r := recover(); !c.closing.Load() && r != nil {
-					if c.lastError != nil {
-						panic(c.lastError)
-					}
-					err, ok := r.(error)
-					if !ok {
-						err = fmt.Errorf("%v", r)
-					}
-					c.lastError = RemoteError{err}
-					select {
-					case c.errorChannel <- err:
-					default:
-					}
-					panic(r)
-				}
-			}()
-
 			for done := false; !done; {
 				var workItem *blockQueueEntry
 
@@ -216,7 +229,7 @@ func (c *Client) queueBlock(block *HashboxBlock) *blockQueueEntry {
 				c.dispatchMutex.Lock()
 				// Blocks are handed to the writer under the lock and in queue order, so a parent never reaches
 				// the server before its children. Later blocks may be written while earlier ones wait for their ACK.
-				inOrder := !c.closing.Load() // the write channel is closed under this lock
+				inOrder := !c.isClosing() // a closing client hands the writer no more blocks
 				for i := 0; workItem == nil && i < len(c.blockQueueList); i++ {
 					entry := c.blockQueueList[i]
 					switch entry.state {
@@ -228,7 +241,7 @@ func (c *Client) queueBlock(block *HashboxBlock) *blockQueueEntry {
 					case blockStateProcessing: // skip, being compressed
 						inOrder = false
 					case blockStateProcessed:
-						// only workers fill the write channel, under this lock, so a send with room never blocks
+						// only workers fill the write channel while the client is not closing, under this lock, so a send with room never blocks
 						if inOrder && len(c.blockWriteChannel) < cap(c.blockWriteChannel) {
 							entry.state = blockStateSending
 							atomic.AddInt64(&c.WriteData, int64(entry.block.UncompressedSize))
@@ -259,10 +272,10 @@ func (c *Client) queueBlock(block *HashboxBlock) *blockQueueEntry {
 					}
 				}
 				if workItem == nil {
-					if len(c.blockQueueList) == 0 || c.closing.Load() {
+					if len(c.blockQueueList) == 0 || c.lastError != nil {
 						done = true
 						c.sendworkers--
-					} else { // every change that makes work is broadcast: a reply (one comes for each block the writer drains), a compression, Close
+					} else { // every change that makes work is broadcast: a reply (one comes for each block the writer drains), a compression, stop
 						c.queueChanged.Wait()
 					}
 				}
@@ -320,12 +333,17 @@ func (c *Client) Authorize() {
 	c.authenticate(c.connection)
 }
 
-// Dial opens a new socket connection and wraps it in a TimeoutConn.
+// Dial opens a new socket connection and wraps it in a TimeoutConn. A closing client gets none, its Close has
+// already taken the connection it closes.
 func (c *Client) Dial() {
-	c.connection = nil // Drop previous connection object
-
 	conn, err := net.Dial("tcp", c.ServerAddress)
 	AbortOnError(err)
+	c.dispatchMutex.Lock()
+	defer c.dispatchMutex.Unlock()
+	if c.isClosing() {
+		_ = conn.Close()
+		panic(errClientClosed)
+	}
 	c.connection = NewTimeoutConn(conn, DEFAULT_CONNECTION_TIMEOUT)
 }
 
@@ -360,6 +378,7 @@ func (c *Client) handleReply(incoming *ProtocolMessage, outgoing *messageDispatc
 	}
 	// the queue's own allocate is answered before its write is sent
 	c.dispatchMutex.Lock()
+	defer c.dispatchMutex.Unlock() // a failed ASSERT must not keep the lock from ioHandler's recover
 	switch incoming.Data.(type) {
 	case *MsgServerReadBlock:
 		ASSERT(q.state == blockStateNew, "ASSERT! Invalid state %d for blockQueue entry", q.state)
@@ -373,7 +392,6 @@ func (c *Client) handleReply(incoming *ProtocolMessage, outgoing *messageDispatc
 		q.state = blockStateCompleted
 	}
 	c.queueChanged.Broadcast()
-	c.dispatchMutex.Unlock()
 }
 
 // maxInFlight is how many messages are written ahead of their replies.
@@ -384,14 +402,14 @@ const maxInFlight = 1024
 // for a reply are resent in order; every client message is safe to repeat.
 func (c *Client) ioHandler() {
 	defer func() {
-		if r := recover(); !c.closing.Load() && r != nil { // a panic was raised inside the goroutine
+		if r := recover(); r != nil { // a panic was raised inside the goroutine
 			err, ok := r.(error)
 			if !ok {
 				err = fmt.Errorf("%v", r)
 			}
-			c.lastError = RemoteError{err}
-			c.errorChannel <- err
-			close(c.errorChannel) // close it to trigger everyone to stop
+			c.dispatchMutex.Lock()
+			c.stop(err)
+			c.dispatchMutex.Unlock()
 		}
 		c.wg.Done()
 	}()
@@ -405,49 +423,49 @@ func (c *Client) ioHandler() {
 }
 
 // nextOutgoing takes the next message, other messages before block writes, numbers it and adds it to the in-flight list.
+// It returns false once the client stopped.
 func (c *Client) nextOutgoing(failed chan any) (*messageDispatch, bool) {
 	var outgoing *messageDispatch
-	var ok bool
 	select {
-	case outgoing, ok = <-c.dispatchChannel:
+	case outgoing = <-c.dispatchChannel:
 	default:
 		select {
-		case outgoing, ok = <-c.dispatchChannel:
-		case outgoing, ok = <-c.blockWriteChannel:
+		case outgoing = <-c.dispatchChannel:
+		case outgoing = <-c.blockWriteChannel:
 		case r := <-failed:
 			panic(r)
+		case <-c.errorChannel:
+			return nil, false
 		}
 	}
-	if ok {
-		outgoing.msg.Num = uint16(atomic.AddUint32(&c.msgNum, 1) - 1)
-		c.inflightMutex.Lock()
-		c.inflight = append(c.inflight, outgoing)
-		c.inflightMutex.Unlock()
-	}
-	return outgoing, ok
+	outgoing.msg.Num = uint16(atomic.AddUint32(&c.msgNum, 1) - 1)
+	c.inflightMutex.Lock()
+	c.inflight = append(c.inflight, outgoing)
+	c.inflightMutex.Unlock()
+	return outgoing, true
 }
 
 // streamConnection streams on one connection, reconnecting first if needed.
 // Returns true when the client is closed, false to reconnect; a fatal error panics.
-func (c *Client) streamConnection() (closed bool) {
+func (c *Client) streamConnection() bool {
 	defer func() {
 		if r := recover(); r != nil {
-			closed = c.closing.Load()
-			if !closed {
-				c.retryOrPanic(r)
-				if c.connection != nil {
-					_ = c.connection.Close() // a reconnect whose handshake failed
-				}
-				c.connection = nil // reconnect on the next call
+			c.retryOrPanic(r)
+			c.dispatchMutex.Lock()
+			if c.connection != nil {
+				_ = c.connection.Close() // a reconnect whose handshake failed
 			}
+			c.connection = nil // reconnect on the next call
+			c.dispatchMutex.Unlock()
 		}
 	}()
 	if c.connection == nil {
 		c.retryCount++
 		Log(LogInfo, "Retrying connection in %s", c.RetryWait)
-		time.Sleep(c.RetryWait)
-		if c.closing.Load() {
-			return true
+		select {
+		case <-time.After(c.RetryWait):
+		case <-c.closing:
+			panic(errClientClosed)
 		}
 		Log(LogInfo, "Reconnecting to server")
 		c.Connect()
@@ -459,9 +477,7 @@ func (c *Client) streamConnection() (closed bool) {
 	go c.readReplies(connection, pending, failed, exited)
 	defer func() {
 		close(pending)
-		if !closed { // on close, Close() closes the connection
-			_ = connection.Close() // wakes the reader if it is reading
-		}
+		_ = connection.Close() // wakes the reader if it is reading
 		<-exited
 	}()
 	// Messages are buffered into shared writes, and flushed before the sender waits: a reply the reader
@@ -521,11 +537,9 @@ func (c *Client) readReplies(connection *TimeoutConn, pending chan struct{}, fai
 }
 
 // retryOrPanic returns if the error lost the connection and a reconnect is allowed, otherwise it panics with it.
+// A closing client never reconnects, its Goodbye ends the conversation.
 func (c *Client) retryOrPanic(err any) {
-	c.inflightMutex.Lock()
-	goodbye := slices.ContainsFunc(c.inflight, func(outgoing *messageDispatch) bool { return outgoing.msg.Type == MsgTypeGoodbye })
-	c.inflightMutex.Unlock()
-	if c.ServerAddress == "" || goodbye || (c.RetryMax >= 0 && c.retryCount >= c.RetryMax) {
+	if c.ServerAddress == "" || c.isClosing() || (c.RetryMax >= 0 && c.retryCount >= c.RetryMax) {
 		panic(err)
 	}
 	switch e := err.(type) {
@@ -546,37 +560,21 @@ func (c *Client) retryOrPanic(err any) {
 	}
 }
 
-// dispatchMessage queues a message, returnChannel (if set) receives the reply
+// dispatchMessage queues a message, returnChannel (if set) receives the reply. A message it does not queue raises
+// the client's error; one queued as the client stops is never sent, and Done raises the error for it.
 func (c *Client) dispatchMessage(msgType uint32, msgData interface{}, returnChannel chan *ProtocolMessage, entry *blockQueueEntry) {
-	defer func() {
-		if r := recover(); !c.closing.Load() && r != nil { // a panic was raised (most likely the channel was closed)
-			if c.lastError != nil {
-				panic(c.lastError)
-			}
-			panic(r)
-		}
-	}()
-
-	if !c.closing.Load() {
-		select {
-		case c.dispatchChannel <- &messageDispatch{msg: &ProtocolMessage{Type: msgType, Data: msgData}, returnChannel: returnChannel, entry: entry}:
-			return
-		case err := <-c.errorChannel:
-			if c.lastError != nil {
-				panic(c.lastError)
-			}
-			AbortOnError(err)
-			panic("Why did we end up here?")
-		}
-	} else if returnChannel != nil {
-		close(returnChannel)
+	if c.isClosing() {
+		panic(RemoteError{errClientClosed})
+	}
+	select {
+	case c.dispatchChannel <- &messageDispatch{msg: &ProtocolMessage{Type: msgType, Data: msgData}, returnChannel: returnChannel, entry: entry}:
+	case <-c.errorChannel:
+		panic(c.lastError)
 	}
 }
 
 // dispatchAndWait will always return the response you were waiting for or throw a panic, so there is no need to check return values
 func (c *Client) dispatchAndWait(msgType uint32, msgData interface{}) interface{} {
-	// Never closed here: dispatchMessage closes it when the client is closing,
-	// a second close would replace the RemoteError below with a runtime panic
 	waiter := make(chan *ProtocolMessage, 1)
 	c.dispatchMessage(msgType, msgData, waiter, nil)
 	return c.waitReply(waiter)
@@ -585,17 +583,10 @@ func (c *Client) dispatchAndWait(msgType uint32, msgData interface{}) interface{
 // waitReply waits for the reply of a dispatched message, see dispatchAndWait.
 func (c *Client) waitReply(waiter chan *ProtocolMessage) interface{} {
 	select {
-	case reply, ok := <-waiter:
-		if !ok {
-			panic(RemoteError{errors.New("server disconnected while waiting for a response")})
-		}
+	case reply := <-waiter:
 		return reply.Data
-	case err := <-c.errorChannel:
-		if c.lastError != nil {
-			panic(c.lastError)
-		}
-		AbortOnError(err)
-		panic(RemoteError{errors.New("connection was closed while waiting for a response")})
+	case <-c.errorChannel:
+		panic(c.lastError)
 	}
 }
 
@@ -653,9 +644,10 @@ func (c *Client) StoreBlock(block *HashboxBlock) Byte128 {
 	c.dispatchMutex.Lock()
 	var entry *blockQueueEntry
 	for entry == nil {
-		if c.closing.Load() {
+		if c.lastError != nil {
 			c.dispatchMutex.Unlock()
-			panic(errors.New("connection closed"))
+			block.Release()
+			panic(c.lastError)
 		}
 		if c.blockQueueMap[block.BlockID] != nil {
 			c.dispatchMutex.Unlock()
@@ -687,12 +679,12 @@ func (c *Client) Commit() {
 }
 
 func (c *Client) Done() bool {
+	c.dispatchMutex.Lock()
+	defer c.dispatchMutex.Unlock()
 	if c.lastError != nil {
 		panic(c.lastError)
 	}
-	c.dispatchMutex.Lock()
-	defer c.dispatchMutex.Unlock()
-	return c.closing.Load() || len(c.blockQueueMap) == 0
+	return len(c.blockQueueMap) == 0
 }
 
 // binary.BigEndian.Get and binary.BigEndian.Put  much faster than
