@@ -158,7 +158,10 @@ func skipDataGap(reader *core.BufferedReader) (int64, error) {
 		core.Log(core.LogDebug, "Cgap marker found in %s, jumping %d bytes", reader.File.Name(), skip)
 		// Special skip logic since Discard only takes int32 and not int64
 		for skip > 0 {
-			n, _ := reader.Discard(core.LimitInt(skip))
+			n, err := reader.Discard(core.LimitInt(skip))
+			if err != nil {
+				return 0, err
+			}
 			offset += int64(n)
 			skip -= int64(n)
 		}

@@ -244,7 +244,7 @@ func (store *Store) CompactFile(fileType int, fileNumber int32) int64 {
 	offset, highWaterMark := int64(storageFileHeaderSize), int64(storageFileHeaderSize)
 	for offset < fileSize {
 		skip, err := skipDataGap(reader)
-		core.AbortOnError(err)
+		core.AbortOnError(err, "Error reading gap at %s:%x (%v), run recover", file.Path, offset, err)
 		deleted += skip
 		offset += skip
 
