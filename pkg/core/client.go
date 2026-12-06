@@ -162,6 +162,8 @@ type blockQueueEntry struct {
 	block *HashboxBlock
 }
 
+// queueBlock returns false while the queue is full. A block larger than QueueMax is let into an empty queue, nothing
+// else would ever make room for it.
 func (c *Client) queueBlock(block *HashboxBlock) bool {
 	c.dispatchMutex.Lock()
 	if c.blockQueueMap[block.BlockID] != nil {
@@ -175,7 +177,7 @@ func (c *Client) queueBlock(block *HashboxBlock) bool {
 	} else {
 		size = bytearray.ChunkQuantize(int64(block.UncompressedSize))
 	}
-	if atomic.LoadInt64(&c.blockQueueSize)+size > c.QueueMax {
+	if len(c.blockQueueList) > 0 && atomic.LoadInt64(&c.blockQueueSize)+size > c.QueueMax {
 		c.dispatchMutex.Unlock()
 		return false // Queue full, retry later
 	}

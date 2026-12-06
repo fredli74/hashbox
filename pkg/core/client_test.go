@@ -86,3 +86,28 @@ func TestStoreRawBlock(t *testing.T) {
 	client.Commit()
 	client.Close(false)
 }
+
+// A block larger than the whole queue is still stored, alone.
+func TestStoreBlockLargerThanQueue(t *testing.T) {
+	client := pipeClient(serveBlocks)
+	client.QueueMax = 1
+	defer client.Close(false)
+	stored := make(chan any, 1)
+	go func() {
+		defer func() { stored <- recover() }()
+		var data bytearray.ByteArray
+		_, _ = data.Write([]byte("block"))
+		client.StoreData(BlockDataTypeRaw, data, nil)
+		for !client.Done() {
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	select {
+	case r := <-stored:
+		if r != nil {
+			t.Fatalf("storing raised %v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("StoreBlock still waits for room the queue can never have")
+	}
+}
