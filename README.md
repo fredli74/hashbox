@@ -60,9 +60,9 @@ After the sweep has completed, a report will be displayed on how much unused dat
 
 **Run a storage file check**
 
-`./hashbox-freebsd-amd64 verify [-content] [-repair]`
+`./hashbox-freebsd-amd64 verify [-content] [-invalidate]`
 
-Optional arguments `-content` will verify all data content. `-repair` will invalidate broken block trees and mark dataset states invalid (this takes the storage lock).
+Optional arguments `-content` will verify all data content. `-invalidate` will invalidate broken block trees and mark dataset states invalid (this takes the storage lock).
 
 
 **Run a storage recovery**

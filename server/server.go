@@ -444,17 +444,17 @@ func run() (returnValue int) {
 		repairCount := storageHandler.store.RecoverData(startfile, endfile)
 
 		if repairCount > 0 {
-			core.Log(core.LogInfo, "Recovered %d blocks. Run verify --repair to validate block trees and flag bad datasets.", repairCount)
+			core.Log(core.LogInfo, "Recovered %d blocks. Run verify -invalidate to validate block trees and flag bad datasets.", repairCount)
 		}
 		core.Log(core.LogInfo, "Recover completed in %.1f minutes.", time.Since(start).Minutes())
 	})
 
 	optVerifyContent := false
-	optRepair := false
+	optInvalidate := false
 	cmd.BoolOption("content", "verify", "Uncompress and verifying block content", &optVerifyContent, cmd.Standard)
-	cmd.BoolOption("repair", "verify", "Invalidate broken block trees and mark dataset states invalid", &optRepair, cmd.Standard)
+	cmd.BoolOption("invalidate", "verify", "Invalidate broken block trees and mark dataset states invalid", &optInvalidate, cmd.Standard)
 	cmd.Command("verify", "", func() {
-		readOnly := !optRepair
+		readOnly := !optInvalidate
 		if !readOnly {
 			if lock, err := lockfile.Lock(filepath.Join(datDirectory, "hashbox.lck")); err != nil {
 				core.Abort("%v", err)

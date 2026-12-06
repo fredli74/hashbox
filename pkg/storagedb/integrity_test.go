@@ -91,7 +91,7 @@ func newVerifyFixture(t *testing.T) verifyFixture {
 	return fx
 }
 
-func TestVerifyContentRepair(t *testing.T) {
+func TestVerifyContentInvalidate(t *testing.T) {
 	fx := newVerifyFixture(t)
 	store := NewStore(fx.dataDir, fx.indexDir)
 	t.Cleanup(store.Close)
