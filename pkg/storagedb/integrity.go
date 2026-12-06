@@ -289,10 +289,10 @@ func (store *Store) checkBlockFromIXEntry(ixEntry *StorageIXEntry, verifiedBlock
 				dataEntry.block = &core.HashboxBlock{}
 			}
 			dataEntry.block.UnserializeHeader(dataFile.Reader)
-			if dataEntry.block.BlockID.Compare(ixEntry.blockID) != 0 {
-				return fmt.Errorf("error reading block %x, metadata cache is pointing to block %x", ixEntry.blockID[:], dataEntry.block.BlockID[:])
-			}
 			core.Log(core.LogTrace, "Block %x location %x:%x verified", ixEntry.blockID[:], dataFileNumber, dataOffset)
+		}
+		if dataEntry.block.BlockID.Compare(ixEntry.blockID) != 0 {
+			return fmt.Errorf("error reading block %x, metadata cache is pointing to block %x", ixEntry.blockID[:], dataEntry.block.BlockID[:])
 		}
 
 		if len(metaEntry.Links) > 0 && ixEntry.flags&entryFlagNoLinks == entryFlagNoLinks {
