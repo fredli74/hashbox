@@ -49,8 +49,15 @@ func TestWriteCommandsRefuseLockedStore(t *testing.T) {
 	if err := holder.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer holder.Wait()
-	defer stdin.Close()
+	t.Cleanup(func() {
+		// closing stdin releases the holder, which must then exit cleanly
+		if err := stdin.Close(); err != nil {
+			t.Error(err)
+		}
+		if err := holder.Wait(); err != nil {
+			t.Error(err)
+		}
+	})
 	if scanner := bufio.NewScanner(stdout); !scanner.Scan() || scanner.Text() != "locked" {
 		t.Fatalf("holder did not lock: %v", scanner.Err())
 	}
